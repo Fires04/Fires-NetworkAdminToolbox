@@ -4,3 +4,10 @@ services:
     ports:
       - "5000:5000"
     restart: unless-stopped
+    environment:
+      # See .env.example -- set in a local .env (gitignored, not this
+      # file) per deployment. Defaults here are the safe/unrestricted
+      # LAN-only behavior.
+      - PUBLIC_TARGETS_ONLY=${PUBLIC_TARGETS_ONLY:-0}
+      - BLOCKED_TARGET_IPS=${BLOCKED_TARGET_IPS:-}
+      - TRUSTED_PROXY_IP=${TRUSTED_PROXY_IP:-192.168.150.10}

@@ -24,3 +24,4 @@ Thumbs.db
 
 # PyFNetwork toolbox
 /logs/
+.env

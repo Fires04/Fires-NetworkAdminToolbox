@@ -291,3 +291,25 @@ docker compose up -d --build
 
 Only the toolbox's own port is exposed -- each app's internal port
 (`apps/*/app.yaml`) stays bound to `127.0.0.1` inside the container.
+
+### Public-facing deployment: `PUBLIC_TARGETS_ONLY`
+
+Several tools here connect to a host/IP the caller supplies
+(`protocol_tester.py`, `host_report.py`'s ping, `virtual_host_tester.py`,
+`virtual_host_screenshot.py`, cert-tools' live-host check) -- fine for a
+LAN-only, trusted-technician deployment, but a problem for one exposed to
+the public internet without a login: anyone could use this server to probe
+or reach into the network it runs on (SSRF).
+
+Set `PUBLIC_TARGETS_ONLY=1` (see `.env.example`) on a deployment that's
+reachable from the internet. It restricts every one of those tools to
+public (non-private/loopback/link-local/CGNAT/...) targets, resolved and
+pinned against DNS rebinding, and turns on a per-client rate limit (5
+POST requests/minute) plus a concurrency cap on the web UI, trusting
+`X-Forwarded-For`/`X-Real-IP` only from the reverse proxy named in
+`TRUSTED_PROXY_IP`. `BLOCKED_TARGET_IPS` additionally blocks specific
+addresses/CIDRs, namely this deployment's own public IP(s) -- otherwise a
+target resolving back to yourself can hairpin straight back into the LAN.
+Leave it unset (default) for a LAN-only deployment, or for local/CLI use --
+internal targets stay fully testable there, same as always. See
+`cli_scripts/target_guard.py` for the implementation and reasoning.

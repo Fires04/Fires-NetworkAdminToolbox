@@ -27,6 +27,10 @@ try:
     import clidescribe
 except ImportError:
     clidescribe = None
+try:
+    import target_guard  # optional: enforces PUBLIC_TARGETS_ONLY (see target_guard.py)
+except ImportError:
+    target_guard = None
 
 
 # ---------------------------------------------------------------------------
@@ -134,6 +138,18 @@ def follow_chain(hostname, ip, port, scheme, path, method, timeout, insecure, da
 
         if new_host == cur_host:
             new_ip = cur_ip
+        elif target_guard and target_guard.public_targets_required():
+            # Different host -- falls through to normal DNS below, which
+            # (unlike the original ip argument, already validated in
+            # main()) hasn't been checked yet. Resolve+pin it now instead
+            # of letting ResolveOverride*Connection's socket.create_connection
+            # re-resolve it unpinned.
+            try:
+                new_ip = target_guard.resolve_and_pin(new_host, new_port)
+            except target_guard.TargetBlockedError as e:
+                warnings.append(f"redirect target host differs ({new_host}) -- blocked: {e}")
+                return {"ok": False, "error": str(e)}, warnings, (cur_host, cur_ip)
+            warnings.append(f"redirect target host differs ({new_host}) -- resolved+validated")
         else:
             new_ip = new_host  # different host -- let normal DNS resolve it instead of forcing our IP
             warnings.append(f"redirect target host differs ({new_host}) -- switching to normal DNS resolution")
@@ -223,6 +239,13 @@ def main():
     port = args.port if args.port is not None else (443 if args.scheme == "https" else 80)
     data = args.data.encode() if args.data else None
     max_redirects = 0 if args.no_follow_redirects else args.max_redirects
+
+    # This tool's whole point is connecting to a caller-given IP directly
+    # (no DNS at all for the initial target) -- under PUBLIC_TARGETS_ONLY
+    # that IP must itself be public, there's no hostname to resolve/pin.
+    if target_guard and target_guard.public_targets_required() and not target_guard.is_public_ip(args.ip):
+        print(f"{args.hostname} @ {args.ip:<15} [FAIL] '{args.ip}' is not a public address -- blocked")
+        sys.exit(1)
 
     result, warnings, final_target = follow_chain(
         args.hostname, args.ip, port, args.scheme, args.path,

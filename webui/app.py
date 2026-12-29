@@ -24,8 +24,11 @@ Then open http://127.0.0.1:5000/.
 import asyncio
 import html
 import json
+import os
 import subprocess
 import sys
+import time
+from collections import defaultdict, deque
 from pathlib import Path
 
 import uvicorn
@@ -44,6 +47,7 @@ RUN_TIMEOUT = 60
 
 sys.path.insert(0, str(SCRIPTS_DIR))
 import clidescribe  # noqa: E402  (needs SCRIPTS_DIR on sys.path first)
+import target_guard  # noqa: E402  (ditto) -- just for public_targets_required() here
 
 app = FastAPI()
 app.mount("/static", StaticFiles(directory=Path(__file__).resolve().parent / "static"), name="static")
@@ -51,6 +55,78 @@ app.mount("/static", StaticFiles(directory=Path(__file__).resolve().parent / "st
 APPS = discover_apps()
 for _name, _cfg in APPS.items():
     app.mount(f"/app/{_name}", RootPathRewrite(_cfg["app"], f"/app/{_name}", _name))
+
+
+# ---------------------------------------------------------------------------
+# Public-deployment safety net: rate limit + concurrency cap
+#
+# Registered on this top-level app, so it wraps every request this process
+# serves, including ones Starlette dispatches on into a mounted sub-app
+# (e.g. /app/cert-tools/api/check) -- one place covers both the CLI-tool
+# subprocess path and every mounted ASGI app, with no per-app duplication.
+#
+# Only active when PUBLIC_TARGETS_ONLY is set (the public-facing
+# networktools.fireit.cz deployment on lima) -- the LAN-only deployment
+# (juliet:5000) is already access-controlled by the network itself, and
+# limiting trusted internal technicians there would just be friction.
+# Only applies to POST (the requests that make this server actually do
+# something -- run a tool, fetch/parse a cert, decrypt a key, ...); plain
+# page GETs are never limited.
+# ---------------------------------------------------------------------------
+
+TRUSTED_PROXY_IP = os.environ.get("TRUSTED_PROXY_IP", "192.168.150.10")
+RATE_LIMIT_MAX = 5
+RATE_LIMIT_WINDOW = 60.0
+CONCURRENCY_CAP = 8
+
+_rate_buckets = defaultdict(deque)
+_inflight = 0
+
+
+def _client_ip(request):
+    """IP to key the rate limit on -- X-Forwarded-For/X-Real-IP are only
+    trusted when the request's immediate peer is the configured reverse
+    proxy (NPM); from anyone else, those headers are attacker-controlled,
+    so they're ignored and the directly-connecting IP is used instead --
+    otherwise any client could dodge the limit by just sending its own
+    fake header.
+    """
+    peer = request.client.host if request.client else None
+    if peer == TRUSTED_PROXY_IP:
+        xff = request.headers.get("x-forwarded-for")
+        if xff:
+            return xff.split(",")[0].strip()
+        xri = request.headers.get("x-real-ip")
+        if xri:
+            return xri.strip()
+    return peer or "unknown"
+
+
+@app.middleware("http")
+async def _public_safety_middleware(request: Request, call_next):
+    global _inflight
+    if request.method != "POST" or not target_guard.public_targets_required():
+        return await call_next(request)
+
+    client_ip = _client_ip(request)
+    now = time.monotonic()
+    bucket = _rate_buckets[client_ip]
+    while bucket and now - bucket[0] > RATE_LIMIT_WINDOW:
+        bucket.popleft()
+    if len(bucket) >= RATE_LIMIT_MAX:
+        return JSONResponse(
+            {"error": f"rate limit exceeded ({RATE_LIMIT_MAX} requests/{int(RATE_LIMIT_WINDOW)}s) -- try again shortly"},
+            status_code=429, headers={"Retry-After": str(int(RATE_LIMIT_WINDOW))},
+        )
+    bucket.append(now)
+
+    if _inflight >= CONCURRENCY_CAP:
+        return JSONResponse({"error": "server busy, try again shortly"}, status_code=503)
+    _inflight += 1
+    try:
+        return await call_next(request)
+    finally:
+        _inflight -= 1
 
 
 # ---------------------------------------------------------------------------

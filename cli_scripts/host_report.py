@@ -36,6 +36,10 @@ try:
     import clidescribe
 except ImportError:
     clidescribe = None
+try:
+    import target_guard  # optional: enforces PUBLIC_TARGETS_ONLY (see target_guard.py)
+except ImportError:
+    target_guard = None
 
 
 # ---------------------------------------------------------------------------
@@ -291,6 +295,14 @@ def build_row(target, resolver, dns_timeout, ping_timeout, skip_ping):
 
     if skip_ping:
         row["ping"] = "skipped"
+    elif row.get("ip") and target_guard and target_guard.public_targets_required() \
+            and not target_guard.is_public_ip(row["ip"]):
+        # Pinging is the one thing here that actually reaches the target
+        # (ICMP, via the system ping binary) -- the DNS lookup above only
+        # ever talks to our own resolver. Even "blind" (no response body),
+        # a public form that reports OK/FAIL per address is a ready-made
+        # internal-network scanner, exactly what this blocks.
+        row["ping"] = "blocked (not a public address)"
     elif row.get("ip"):
         ok, latency = ping(row["ip"], timeout=ping_timeout)
         if ok is None:
@@ -368,6 +380,17 @@ def main():
         targets = parse_target_list(args.targets)
 
     resolver = args.resolver or _default_resolver()
+
+    # --resolver sends a DNS query (an arbitrary-ish UDP packet with a
+    # response/no-response signal) to whatever address it's given -- a
+    # public caller picking their own resolver is effectively a limited
+    # internal-port probe, independent of which target hostnames are
+    # queried. Only restricted when a resolver was actually supplied
+    # (args.resolver) -- the computed default always falls back to this
+    # container's own, already-trusted /etc/resolv.conf entry or 1.1.1.1.
+    if (args.resolver and target_guard and target_guard.public_targets_required()
+            and not target_guard.is_public_ip(resolver)):
+        parser.error(f"--resolver '{resolver}' is not a public address (blocked on this deployment)")
 
     rows = []
     for target in targets:

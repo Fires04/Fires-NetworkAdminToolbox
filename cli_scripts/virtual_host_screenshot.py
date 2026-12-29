@@ -26,11 +26,16 @@ Usage:
 import argparse
 import socket
 import sys
+import urllib.parse
 
 try:
     import clidescribe
 except ImportError:
     clidescribe = None
+try:
+    import target_guard  # optional: enforces PUBLIC_TARGETS_ONLY (see target_guard.py)
+except ImportError:
+    target_guard = None
 
 try:
     from playwright.sync_api import sync_playwright
@@ -61,6 +66,38 @@ def _redirect_warnings(response):
     return warnings
 
 
+def _make_route_guard(pinned_hostname):
+    """Best-effort SSRF guard for sub-resources (CSS/JS/images/XHR/iframes,
+    ...) the page loads beyond the one hostname --host-resolver-rules
+    already pins. Checked here, in Python, before telling Chromium to
+    proceed with each request -- Chromium still does its own, independent
+    DNS resolution when it actually connects, so unlike
+    target_guard.pinned_connection for the stdlib-socket tools, this is a
+    *reduction* in attack surface, not a true pin: an attacker who can
+    change a hostname's DNS answer between this check and Chromium's own
+    connect a moment later (classic rebinding) isn't stopped by this
+    alone. A container-level egress firewall (block outbound to
+    RFC1918/etc. from this container) is the real backstop for this tool
+    specifically -- that's infra/Docker config, flagged separately, not
+    something this script can do for itself.
+    """
+    def _route_guard(route):
+        host = urllib.parse.urlsplit(route.request.url).hostname
+        if not host or host == pinned_hostname:
+            # Unparseable (let it fail naturally) or the one hostname
+            # --host-resolver-rules pins to the address already validated
+            # in main() before the browser was even launched.
+            route.continue_()
+            return
+        try:
+            target_guard.resolve_and_pin(host)
+        except target_guard.TargetBlockedError:
+            route.abort()
+            return
+        route.continue_()
+    return _route_guard
+
+
 def take_screenshot(hostname, ip, port, scheme, path, width, height, timeout, insecure, full_page):
     url = f"{scheme}://{hostname}:{port}{path}" if port not in (80, 443) else f"{scheme}://{hostname}{path}"
 
@@ -86,6 +123,8 @@ def take_screenshot(hostname, ip, port, scheme, path, width, height, timeout, in
             context.add_init_script(
                 "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
             )
+            if target_guard and target_guard.public_targets_required():
+                context.route("**/*", _make_route_guard(hostname))
             page = context.new_page()
 
             # A page that looks broken/unstyled in the screenshot is usually
@@ -178,6 +217,10 @@ def main():
         except socket.gaierror as e:
             print(f"{args.hostname} [FAIL] DNS resolution failed: {e}")
             sys.exit(1)
+
+    if target_guard and target_guard.public_targets_required() and not target_guard.is_public_ip(ip):
+        print(f"{args.hostname} @ {ip:<15} [FAIL] '{ip}' is not a public address -- blocked")
+        sys.exit(1)
 
     port = args.port if args.port is not None else (443 if args.scheme == "https" else 80)
 

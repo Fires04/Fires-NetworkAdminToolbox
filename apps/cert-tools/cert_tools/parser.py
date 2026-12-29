@@ -13,6 +13,8 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from cert_tools import target_guard
+
 _PEM_RE = re.compile(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", re.S)
 
 
@@ -295,10 +297,24 @@ def fetch_chain_from_host(hostname, port, timeout=8.0):
     the server sends it, via `openssl s_client -showcerts` (a real TLS
     connection, not a Python ssl.getpeercert() call, which only ever
     exposes the leaf certificate). Raises RuntimeError on failure.
+
+    Under PUBLIC_TARGETS_ONLY, resolves+validates hostname first and
+    connects to that pinned IP via -connect, while -servername keeps using
+    the original hostname for SNI -- openssl already separates the two, so
+    no change needed elsewhere. Pinning (rather than letting openssl do
+    its own, separate DNS lookup here) is what closes DNS rebinding.
     """
+    connect_target = f"{hostname}:{port}"
+    if target_guard.public_targets_required():
+        try:
+            pinned_ip = target_guard.resolve_and_pin(hostname, port)
+        except target_guard.TargetBlockedError as e:
+            raise RuntimeError(str(e))
+        connect_target = f"{pinned_ip}:{port}"
+
     try:
         proc = _run(
-            ["openssl", "s_client", "-connect", f"{hostname}:{port}",
+            ["openssl", "s_client", "-connect", connect_target,
              "-servername", hostname, "-showcerts", "-verify", "10"],
             input_bytes=b"", timeout=timeout,
         )

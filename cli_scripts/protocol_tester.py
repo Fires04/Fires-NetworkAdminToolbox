@@ -75,6 +75,10 @@ try:
 except ImportError:
     clidescribe = None
 try:
+    import target_guard  # optional: enforces PUBLIC_TARGETS_ONLY (see target_guard.py)
+except ImportError:
+    target_guard = None
+try:
     import paramiko  # optional: enables -p sftp (no stdlib SSH client)
 except ImportError:
     paramiko = None
@@ -565,7 +569,8 @@ def test_http(ip, port, timeout, user=None, password=None, path="/", **kwargs):
     return True, msg, details
 
 
-def test_https(ip, port, timeout, check_chain=False, user=None, password=None, path="/", **kwargs):
+def test_https(ip, port, timeout, check_chain=False, user=None, password=None, path="/",
+                connect_ip=None, **kwargs):
     """HTTPS: TLS handshake + certificate validity/trust check + HEAD request.
 
     With check_chain=True (--check-chain), also fetches the full certificate
@@ -574,6 +579,13 @@ def test_https(ip, port, timeout, check_chain=False, user=None, password=None, p
     single-cert trust check above can't distinguish from other verification
     failures. If --user/--password are supplied and the server responds 401
     Unauthorized, retries the HEAD request once with HTTP Basic auth.
+
+    connect_ip, when given (by _run_target, under PUBLIC_TARGETS_ONLY), is
+    the pre-validated/pinned IP to use for the --check-chain openssl
+    subprocess specifically -- that one shells out to `openssl s_client`
+    rather than using socket.create_connection, so it's the one connection
+    in this function target_guard.pinned_connection's monkeypatch can't
+    reach. `ip` keeps being used for TLS SNI/-servername either way.
     """
     try:
         info = _get_cert_chain_info(ip, port, timeout)
@@ -648,7 +660,7 @@ def test_https(ip, port, timeout, check_chain=False, user=None, password=None, p
 
     if check_chain:
         try:
-            chain_info = _get_full_chain_info(ip, port, ip, timeout)
+            chain_info = _get_full_chain_info(connect_ip or ip, port, ip, timeout)
         except RuntimeError as e:
             details["chain_error"] = str(e)
             message += f" | chain check failed: {e}"
@@ -750,6 +762,14 @@ def _ftp_pasv_list(sock, timeout, send, recv):
         n = [int(x) for x in m.groups()]
         data_ip = ".".join(str(x) for x in n[:4])
         data_port = n[4] * 256 + n[5]
+
+        # data_ip comes from the SERVER's own PASV reply, not from DNS --
+        # target_guard.pinned_connection (keyed on the hostname the user
+        # typed) doesn't cover it, so a malicious/compromised FTP server
+        # could otherwise hand back an internal address and have this
+        # connect there on its behalf. Needs its own direct check.
+        if target_guard and target_guard.public_targets_required() and not target_guard.is_public_ip(data_ip):
+            return False, f"PASV returned a non-public data address ({data_ip}) -- blocked", {}
 
         with socket.create_connection((data_ip, data_port), timeout=timeout) as dsock:
             dsock.settimeout(timeout)
@@ -1757,6 +1777,14 @@ def test_imaps(ip, port, timeout, user=None, password=None, **kwargs):
         return False, f"connection error: {e}", {"transcript": transcript}
 
 
+# Protocols that send over a raw UDP socket (socket.socket().sendto()),
+# not socket.create_connection() -- target_guard.pinned_connection only
+# intercepts the latter, so these need the pinned IP substituted directly
+# as the target instead (see _run_target below). None of them have a
+# hostname/SNI concept worth preserving separately, so the substitution
+# is also just correct, not merely a workaround.
+UDP_PROTOCOLS = {"udp", "dns", "ntp", "ike"}
+
 PROTOCOLS = {
     "dns": {
         "port": 53,
@@ -2087,6 +2115,39 @@ def run_and_print(protocol, ip, port, timeout, verbose, label=None, **extra):
     return ok, msg, details
 
 
+def _run_target(protocol, host, port, timeout, verbose, **extra):
+    """run_and_print, but first enforcing target_guard when
+    PUBLIC_TARGETS_ONLY is set: resolves/validates/pins `host` and wires
+    the pinned IP into whichever mechanism the protocol actually needs --
+    a monkeypatched socket.create_connection for ordinary TCP protocols
+    (via target_guard.pinned_connection, so `host` keeps flowing through
+    to every test_* function unchanged, for TLS SNI/HTTP Host), a
+    connect_ip kwarg for https's own openssl-subprocess chain check
+    (bypasses that monkeypatch), or a straight IP substitution for UDP
+    protocols, which have no hostname/SNI concept to preserve.
+
+    A no-op (today's exact behavior, no guard overhead) when the env var
+    isn't set -- the LAN-only juliet deployment, or direct CLI use.
+    """
+    if not (target_guard and target_guard.public_targets_required()):
+        return run_and_print(protocol, host, port, timeout, verbose, **extra)
+
+    try:
+        pinned_ip = target_guard.resolve_and_pin(host, port)
+    except target_guard.TargetBlockedError as e:
+        print(f"{host:<16} [BLOCKED] {e}")
+        return False, str(e), {}
+
+    if protocol in UDP_PROTOCOLS:
+        return run_and_print(protocol, pinned_ip, port, timeout, verbose, **extra)
+
+    if protocol == "https":
+        extra = dict(extra, connect_ip=pinned_ip)
+
+    with target_guard.pinned_connection(host, pinned_ip):
+        return run_and_print(protocol, host, port, timeout, verbose, **extra)
+
+
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
@@ -2184,11 +2245,19 @@ def main():
                 print(f"{ip:<16} [DNS  FAIL] could not resolve: {e}")
 
         if args.ping:
-            ok, msg = ping(ip, timeout=min(args.timeout, 2))
-            status = "OK  " if ok else "FAIL"
-            print(f"{ip:<16} [PING {status}] {msg}")
+            ping_target = ip
+            if target_guard and target_guard.public_targets_required():
+                try:
+                    ping_target = target_guard.resolve_and_pin(ip, port)
+                except target_guard.TargetBlockedError as e:
+                    print(f"{ip:<16} [PING BLOCKED] {e}")
+                    ping_target = None
+            if ping_target:
+                ok, msg = ping(ping_target, timeout=min(args.timeout, 2))
+                status = "OK  " if ok else "FAIL"
+                print(f"{ip:<16} [PING {status}] {msg}")
 
-        ok, msg, details = run_and_print(args.protocol, ip, port, args.timeout, args.verbose, **target_extra)
+        ok, msg, details = _run_target(args.protocol, ip, port, args.timeout, args.verbose, **target_extra)
 
         # If an HTTP test hit a redirect to https://, automatically follow up
         # with an HTTPS test against the redirect target.
@@ -2201,9 +2270,9 @@ def main():
             if parsed.query:
                 target_path += "?" + parsed.query
             print(f"{ip:<16} [HTTP->HTTPS] redirect detected -> testing {target_host}:{target_port}")
-            run_and_print("https", target_host, target_port, args.timeout, args.verbose,
-                          check_chain=args.check_chain, user=args.user, password=args.password,
-                          path=target_path)
+            _run_target("https", target_host, target_port, args.timeout, args.verbose,
+                        check_chain=args.check_chain, user=args.user, password=args.password,
+                        path=target_path)
 
 
 if __name__ == "__main__":
