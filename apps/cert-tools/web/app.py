@@ -23,6 +23,7 @@ from typing import Annotated
 from fastapi import FastAPI, File, Form, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 
+from cert_tools import target_guard
 from cert_tools.keys import build_pfx, decrypt_private_key, is_key_encrypted
 from cert_tools.parser import (
     build_chains,
@@ -174,6 +175,16 @@ async def api_check(
 ):
     try:
         fetched = fetch_chain_from_host(hostname, port, timeout)
+    except target_guard.TargetBlockedError as e:
+        # A rejected *input* (not a public address), not a failure to
+        # reach it -- 400, not 502. Matters beyond HTTP correctness: a
+        # reverse proxy/CDN in front of this app (Cloudflare, here) can
+        # swallow a 502's body and replace it with its own generic error
+        # page, since 502/504 are exactly the codes that signal "the
+        # origin itself is unreachable/broken" -- which this response
+        # isn't. A 4xx is never treated that way, so the actual JSON
+        # error reaches the caller.
+        return JSONResponse({"error": str(e)}, status_code=400)
     except RuntimeError as e:
         return JSONResponse({"error": str(e)}, status_code=502)
 

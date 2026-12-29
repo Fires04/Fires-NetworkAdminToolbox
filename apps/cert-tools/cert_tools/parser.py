@@ -296,7 +296,8 @@ def fetch_chain_from_host(hostname, port, timeout=8.0):
     """Connect to hostname:port and fetch the certificate chain exactly as
     the server sends it, via `openssl s_client -showcerts` (a real TLS
     connection, not a Python ssl.getpeercert() call, which only ever
-    exposes the leaf certificate). Raises RuntimeError on failure.
+    exposes the leaf certificate). Raises RuntimeError on failure, or
+    target_guard.TargetBlockedError if PUBLIC_TARGETS_ONLY rejects hostname.
 
     Under PUBLIC_TARGETS_ONLY, resolves+validates hostname first and
     connects to that pinned IP via -connect, while -servername keeps using
@@ -306,10 +307,10 @@ def fetch_chain_from_host(hostname, port, timeout=8.0):
     """
     connect_target = f"{hostname}:{port}"
     if target_guard.public_targets_required():
-        try:
-            pinned_ip = target_guard.resolve_and_pin(hostname, port)
-        except target_guard.TargetBlockedError as e:
-            raise RuntimeError(str(e))
+        # Left as TargetBlockedError (not wrapped into RuntimeError) so
+        # callers can tell "rejected input" apart from "really failed to
+        # connect" -- api_check uses that to answer 400 instead of 502.
+        pinned_ip = target_guard.resolve_and_pin(hostname, port)
         connect_target = f"{pinned_ip}:{port}"
 
     try:
